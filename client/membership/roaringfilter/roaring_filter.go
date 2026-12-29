@@ -57,12 +57,12 @@
 package roaringfilter
 
 import (
-	"bytes"
 	"encoding/binary"
+	"math"
 	"slices"
 
-	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/cockroachdb/errors"
+	"github.com/jpg/goaring/goaring64"
 )
 
 const (
@@ -106,52 +106,51 @@ func Build(members []int64) ([]byte, error) {
 // happens as each value is consumed, so callers do not need an intermediate
 // []int64 allocation.
 func BuildSigned[T ~int | ~int8 | ~int16 | ~int32 | ~int64](members []T) ([]byte, error) {
-	var sortedKeys []uint64
+	// Counting first means an ordered set that is too large is rejected before
+	// anything is allocated for it.
+	//
+	// Ordering is on the two's-complement key, not the signed value: an int64
+	// slice that is ascending as signed, like {-1, 5}, maps to
+	// {0xffffffffffffffff, 5} and is descending as keys.
 	ascending, highContainerCount, lowContainerCount := memberContainerCounts(members)
-	if !ascending {
-		sortedKeys = make([]uint64, len(members))
-		for i, member := range members {
-			sortedKeys[i] = uint64(int64(member))
-		}
-		slices.Sort(sortedKeys)
-		highContainerCount, lowContainerCount = sortedKeyContainerCounts(sortedKeys)
-	}
 	if _, err := estimateAndCheckDecodedBytes(0, highContainerCount, lowContainerCount); err != nil {
 		return nil, err
 	}
 
-	bitmap := roaring64.New()
-	if len(members) > 0 {
-		// Insert in ascending key order. A Roaring bitmap is a set, so input
-		// order cannot change the result, but roaring64 keeps its high-32
-		// containers in a sorted slice and binary-searches it per inserted
-		// value: an unsorted set spread over many 2^32 buckets makes each new
-		// key an insert into the middle of that slice, which is O(n^2) memmove
-		// overall (measured: 51s for 1M uniformly-random int64, vs 0.2s sorted).
-		//
-		// Ordering is on the two's-complement key, not the signed value: an
-		// int64 slice that is ascending as signed, like {-1, 5}, maps to
-		// {0xffffffffffffffff, 5} and is descending as keys.
-		if ascending {
-			// Already in key order — the common shape for auto-increment ids,
-			// contiguous ranges and sorted query results. Insert in place: each
-			// Add extends the last container or appends a new one, so this is
-			// linear and, unlike the sort path, allocates nothing per member.
-			for _, member := range members {
-				bitmap.Add(uint64(int64(member)))
-			}
-		} else {
-			bitmap.AddMany(sortedKeys)
+	var (
+		blob        []byte
+		cardinality uint64
+		err         error
+	)
+	if ascending {
+		// The common shape for auto-increment ids, contiguous ranges and sorted
+		// query results. It is written straight after the header. Only duplicates
+		// need a copy, to leave them out.
+		if hasNeighborDuplicates(members) {
+			members = slices.Compact(slices.Clone(members))
 		}
+		cardinality = uint64(len(members))
+		blob, err = goaring64.AppendSorted(make([]byte, HeaderSize), members)
+		if err != nil {
+			return nil, errors.Errorf("failed to serialize roaring bitmap: %v", err)
+		}
+	} else {
+		keys := make([]uint64, len(members))
+		for i, member := range members {
+			keys[i] = uint64(int64(member))
+		}
+		// Of takes any order, and is faster than sorting first.
+		bitmap := goaring64.Of(keys...)
+		highContainerCount, lowContainerCount = bitmapContainerCounts(bitmap)
+		if _, err := estimateAndCheckDecodedBytes(0, highContainerCount, lowContainerCount); err != nil {
+			return nil, err
+		}
+		cardinality = bitmap.Count()
+		blob = make([]byte, HeaderSize, HeaderSize+bitmap.EncodedSize())
+		blob, _ = bitmap.AppendBinary(blob) // the error is always nil
 	}
-	bitmap.RunOptimize()
 
-	// GetSerializedSizeInBytes is exact for the portable format, so the envelope
-	// can be sized up front and the body written straight into its tail. Going
-	// through ToBytes would allocate a second, equally large buffer and copy it
-	// in, doubling peak footprint for a blob that is already the largest thing
-	// in the request.
-	bodyLen := bitmap.GetSerializedSizeInBytes()
+	bodyLen := uint64(len(blob) - HeaderSize)
 	if bodyLen > MaxBodyBytes {
 		return nil, errors.Errorf(
 			"roaring bitmap body too large: %d bytes, exceeds max %d", bodyLen, MaxBodyBytes)
@@ -160,29 +159,22 @@ func BuildSigned[T ~int | ~int8 | ~int16 | ~int32 | ~int64](members []T) ([]byte
 		return nil, err
 	}
 
-	blob := make([]byte, HeaderSize+int(bodyLen))
 	copy(blob[0:4], Magic)
 	binary.LittleEndian.PutUint16(blob[4:6], Version)
 	binary.LittleEndian.PutUint16(blob[6:8], FormatPortableRoaring64)
-	binary.LittleEndian.PutUint64(blob[8:16], bitmap.GetCardinality())
+	binary.LittleEndian.PutUint64(blob[8:16], cardinality)
 	binary.LittleEndian.PutUint64(blob[16:24], bodyLen)
-	binary.LittleEndian.PutUint64(blob[24:32], 0)
-
-	// A zero-length slice over the envelope's tail: WriteTo appends into the
-	// existing capacity rather than growing a new buffer.
-	body := bytes.NewBuffer(blob[HeaderSize:HeaderSize])
-	written, err := bitmap.WriteTo(body)
-	if err != nil {
-		return nil, errors.Errorf("failed to serialize roaring bitmap: %v", err)
-	}
-	if uint64(written) != bodyLen || body.Len() != int(bodyLen) {
-		// Would mean GetSerializedSizeInBytes disagreed with WriteTo, so the
-		// declared body_len no longer describes the bytes. Fail rather than emit
-		// a blob every validator downstream would reject.
-		return nil, errors.Errorf(
-			"roaring bitmap serialized %d bytes into a %d-byte body", written, bodyLen)
-	}
 	return blob, nil
+}
+
+// hasNeighborDuplicates reports whether any member equals the one before it.
+func hasNeighborDuplicates[T comparable](members []T) bool {
+	for i := 1; i < len(members); i++ {
+		if members[i] == members[i-1] {
+			return true
+		}
+	}
+	return false
 }
 
 // memberContainerCounts reports whether members is already non-decreasing in
@@ -211,21 +203,21 @@ func memberContainerCounts[T ~int | ~int8 | ~int16 | ~int32 | ~int64](members []
 	return true, highContainerCount, lowContainerCount
 }
 
-func sortedKeyContainerCounts(keys []uint64) (uint64, uint64) {
-	if len(keys) == 0 {
-		return 0, 0
-	}
-	highContainerCount := uint64(1)
-	lowContainerCount := uint64(1)
-	previous := keys[0]
-	for _, key := range keys[1:] {
-		if key>>32 != previous>>32 {
+// bitmapContainerCounts counts what memberContainerCounts does, by skipping from
+// the first key of each low container to the next container.
+func bitmapContainerCounts(bitmap *goaring64.Bitmap) (uint64, uint64) {
+	var highContainerCount, lowContainerCount, nextHigh uint64
+	cursor := bitmap.Cursor()
+	for key, ok := cursor.Next(); ok; key, ok = cursor.Next() {
+		lowContainerCount++
+		if key>>32 >= nextHigh {
 			highContainerCount++
+			nextHigh = key>>32 + 1
 		}
-		if key>>16 != previous>>16 {
-			lowContainerCount++
+		if key>>16 == math.MaxUint64>>16 {
+			break
 		}
-		previous = key
+		cursor.Seek((key>>16 + 1) << 16)
 	}
 	return highContainerCount, lowContainerCount
 }
